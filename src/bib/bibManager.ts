@@ -2142,30 +2142,6 @@ export class BibManager {
       }
     }
 
-    // Derived files follow the note's OLD key. The `@key` boundary excludes the
-    // note itself (`.`), excerpt images (`_`), and suffixed keys (`a`), all of
-    // which continue a citekey.
-    const derived: DerivedRename[] = [];
-    const seen = new Set<string>();
-    const conflicts: string[] = [];
-    const allFiles = vault.getFiles();
-    for (const r of renames) {
-      if (!r.fromKey || r.fromKey === r.toKey) continue;
-      for (const file of allFiles) {
-        const newName = derivedRenameFor(file.name, r.fromKey, r.toKey);
-        if (!newName) continue;
-        const dir = file.path.replace(/[^/]+$/, '');
-        const newPath = normalizePath(`${dir}${newName}`);
-        if (seen.has(newPath)) continue;
-        if (vault.getAbstractFileByPath(newPath)) {
-          conflicts.push(newPath);
-          continue;
-        }
-        seen.add(newPath);
-        derived.push({ path: file.path, newPath, fromKey: r.fromKey, toKey: r.toKey });
-      }
-    }
-
     // Cite-only renames: detected from the persisted library cache diff
     // (`pendingCitekeyRenames`), for items with NO literature note. The note
     // pass above cannot see them — there is no note to record the old key.
@@ -2178,6 +2154,37 @@ export class BibManager {
         .filter((k): k is string => !!k)
     );
     const citeOnly = citeOnlyPairs(this.pendingCitekeyRenames(), noteFromKeys);
+
+    // Derived files follow the old key. This must cover BOTH note-backed
+    // renames and cite-only pairs: when the literature note is already current
+    // (for example because Midad updated it), there is no NoteReconcile entry,
+    // but the transcription/translation files still carry the old key.
+    // The `@key` boundary excludes the note itself (`.`), excerpt images (`_`),
+    // and suffixed keys (`a`), all of which continue a citekey.
+    const derived: DerivedRename[] = [];
+    const seen = new Set<string>();
+    const conflicts: string[] = [];
+    const allFiles = vault.getFiles();
+    const derivedPairs: Array<{ fromKey: string; toKey: string }> = [
+      ...renames.map((r) => ({ fromKey: r.fromKey, toKey: r.toKey })),
+      ...citeOnly,
+    ];
+    for (const pair of derivedPairs) {
+      if (!pair.fromKey || pair.fromKey === pair.toKey) continue;
+      for (const file of allFiles) {
+        const newName = derivedRenameFor(file.name, pair.fromKey, pair.toKey);
+        if (!newName) continue;
+        const dir = file.path.replace(/[^/]+$/, '');
+        const newPath = normalizePath(`${dir}${newName}`);
+        if (seen.has(newPath)) continue;
+        if (vault.getAbstractFileByPath(newPath)) {
+          conflicts.push(newPath);
+          continue;
+        }
+        seen.add(newPath);
+        derived.push({ path: file.path, newPath, fromKey: pair.fromKey, toKey: pair.toKey });
+      }
+    }
 
     return { renames, citeOnly, blocked, unresolved, derived, conflicts, duplicateCitekeys };
   }

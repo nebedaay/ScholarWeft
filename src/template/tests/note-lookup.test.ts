@@ -129,6 +129,12 @@ describe('derivedRenameFor', () => {
     expect(derivedRenameFor('@old V. 1 - translation.md', 'old', 'new')).toBe(
       '@new V. 1 - translation.md'
     );
+    expect(
+      derivedRenameFor('@old - transcription - vol. 1.md', 'old', 'new')
+    ).toBe('@new - transcription - vol. 1.md');
+    expect(
+      derivedRenameFor('@old - transcription - Chapter 6.md', 'old', 'new')
+    ).toBe('@new - transcription - Chapter 6.md');
   });
 
   it('never touches the note itself, images, or suffixed keys', () => {
