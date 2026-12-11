@@ -56,6 +56,7 @@ import { CitekeyRenameModal } from './modals/citekeyRenameModal';
 import { CitekeyReconcileModal } from './modals/citekeyReconcileModal';
 import type { CitekeyReconcilePlan } from './template/note-lookup';
 import {
+  citekeyFromBasename,
   isZotLitManaged,
   noteNameMatchesCitekey,
   stableKeyGroupID,
@@ -192,6 +193,25 @@ const bibliographyExtensions = new Set(['bib', 'json', 'yaml', 'yml']);
  * identity mid-session is picked up without a restart.
  */
 const NON_SW_NOTES_REVIEW_MS = 2 * 60 * 1000;
+
+/**
+ * Delay before the deferred startup queue begins, so none of its whole-vault
+ * passes compete with Obsidian's own startup (metadata cache build, first
+ * paint). The active note is already rendered by then; this work is optional.
+ */
+const DEFERRED_STARTUP_DELAY_MS = 6000;
+
+/**
+ * How long the deferred queue waits for the reference library before running
+ * anyway. Bounded so a missing/slow Zotero never postpones startup work.
+ */
+const DEFERRED_LIBRARY_WAIT_MS = 4000;
+
+/** TEMPORARY startup diagnostics (remove once the slow-startup cause is found). */
+const SW_STARTUP_TRACE = false;
+
+/** TEMPORARY trace sink: append timings to `.tmp/sw-startup-trace.log`. */
+const SW_TRACE_PATH = '.tmp/sw-startup-trace.log';
 
 function isBibliographyFile(file: TAbstractFile): file is TFile {
   return file instanceof TFile && bibliographyExtensions.has(file.extension);
@@ -336,20 +356,52 @@ export default class ReferenceList extends Plugin {
   async onload() {
     const { app } = this;
 
+    try {
+      await app.vault.adapter.write(
+        SW_TRACE_PATH,
+        `ScholarWeft startup ${new Date().toISOString()}\n`,
+      );
+    } catch {
+      /* ignore */
+    }
+    await this.traceStartup('onload:start');
+
+    const onWindowError = (ev: ErrorEvent) => {
+      void this.traceStartup('error:window', {
+        message: ev.message,
+        stack: String((ev.error as Error | undefined)?.stack ?? ''),
+      });
+    };
+    window.addEventListener('error', onWindowError);
+    this.register(() => window.removeEventListener('error', onWindowError));
+    const onRejection = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason as { stack?: string; message?: string } | undefined;
+      void this.traceStartup('error:rejection', {
+        message: String(reason?.message ?? ev.reason),
+        stack: String(reason?.stack ?? ''),
+      });
+    };
+    window.addEventListener('unhandledrejection', onRejection);
+    this.register(() => window.removeEventListener('unhandledrejection', onRejection));
+
     await this.loadSettings();
+    await this.traceStartup('onload:loadSettings');
 
     // Rename the ancestral `.pandoc` cache folder to `.scholar-weft` once, so
     // existing installs keep their library/style/render caches.
     await this.migrateCacheDir();
+    await this.traceStartup('onload:migrateCacheDir');
 
     // Extract bundled scripts and templates into the plugin directory so
     // users who installed via BRAT get everything they need automatically.
     await setupAssets(this);
+    await this.traceStartup('onload:setupAssets');
 
     // Apply the YAML addon through the body class, and retire the old
     // generated snippet if this vault still has one. Always call it — the
     // migration has to run even when the addon is off.
     await applyYamlFormatting(this, this.settings.yamlFormattingEnabled === true);
+    await this.traceStartup('onload:applyYamlFormatting');
 
     // A literature-note update rewrites the file; restore the body cursor when
     // a background tab that was open at the time is next shown.
@@ -425,18 +477,26 @@ export default class ReferenceList extends Plugin {
     // already shows formatted citations. No raw [@key] flash, no forced
     // re-render. This does not depend on the Zotero engine (still loading);
     // validity uses the file mtime + persisted library version.
-    await this.bibManager.loadRenderedCache();
-    // Restore the persisted Zotero select-link / PDF maps so cold starts
-    // skip the per-citekey HTTP fetch entirely.
-    await this.bibManager.loadZLinks();
-    // Restore the MRU list that drives the 0/1/2-character autocomplete.
-    await this.bibManager.loadRecentKeys();
-    // Restore the Zotero child-delta watermark for auto note-update.
-    await this.bibManager.loadSyncState();
-    // Restore the fetched-children cache (skip re-fetching unchanged items).
-    await this.bibManager.loadChildrenCache();
-    // Restore the template-hash timeline.
-    await this.bibManager.loadTemplateHistory();
+    // These are independent, so load them in parallel instead of one await
+    // after another — `onload` is part of Obsidian's startup, so keep it short.
+    await this.traceStartup('onload:caches:start');
+    await Promise.all([
+      // Rendered-citation cache: needed for the first frame of a cached note.
+      this.bibManager.loadRenderedCache(),
+      // Persisted Zotero select-link / PDF maps, so cold starts skip the
+      // per-citekey HTTP fetch entirely.
+      this.bibManager.loadZLinks(),
+      // MRU list that drives the 0/1/2-character autocomplete.
+      this.bibManager.loadRecentKeys(),
+      // Zotero child-delta watermark for auto note-update.
+      this.bibManager.loadSyncState(),
+      // Template-hash timeline.
+      this.bibManager.loadTemplateHistory(),
+    ]);
+    await this.traceStartup('onload:caches:done');
+    // The fetched-children cache (10+ MB) is only needed when a literature note
+    // is imported/updated; it now loads lazily (see the deferred startup queue
+    // and `fetchChildren`) instead of delaying plugin load.
     this.api = {
       version: API_VERSION,
       focusReferenceListView: () => this.initLeaf(),
@@ -455,7 +515,11 @@ export default class ReferenceList extends Plugin {
     this.initPromise.promise
       .then(async () => {
         const { settings, bibManager } = this;
-        debugLog('[sw:main] initPromise.then fired — starting bib load');
+        // The library is loaded LAZILY — on autocomplete, an explicit command,
+        // or the weekly maintenance timer — never as part of startup. Wait for
+        // that request; if it never comes, this body never runs.
+        await this.libraryRequest.promise;
+        debugLog('[sw:main] library load requested — starting bib load');
         // Load sources in priority order: .bib first (lower priority),
         // Zotero on top (higher priority, wins on conflicts).
         //
@@ -467,7 +531,7 @@ export default class ReferenceList extends Plugin {
         // it retries until entries arrive — so what we report here is truthful.
         const hasSources =
           (settings.bibliographyPaths?.length ?? 0) > 0 || settings.pullFromZotero;
-        const loadNotice = hasSources ? new Notice('ScholarWeft: preparing your references…', 0) : null;
+        const loadNotice = hasSources ? new Notice('ScholarWeft: loading your saved references…', 0) : null;
         const setNotice = (msg: string) => {
           try {
             loadNotice?.setMessage(`ScholarWeft: ${msg}`);
@@ -475,6 +539,7 @@ export default class ReferenceList extends Plugin {
             /* older Obsidian: keep the original message */
           }
         };
+        await this.traceStartup('bib:loadAllSources:start');
         try {
           await bibManager.loadAllSources({
             fromCache: true,
@@ -484,8 +549,12 @@ export default class ReferenceList extends Plugin {
             },
           });
         } finally {
+          await this.traceStartup('bib:loadAllSources:done');
           loadNotice?.hide();
           this.setStatusBarIdle();
+          // Everything else is done: now let the already-open panel render.
+          this.panelRenderReady = true;
+          void this.processReferences();
         }
         // Force all open reading-mode views to re-render now that the citation
         // engine is ready. The markdown post-processor runs synchronously when
@@ -506,7 +575,22 @@ export default class ReferenceList extends Plugin {
         // If renames are detected, refreshGlobalZBib() schedules the
         // confirmation modal itself (works for startup and mid-session refreshes).
         if (settings.pullFromZotero) {
-          bibManager.refreshGlobalZBib().catch(console.error);
+          // This is the LIVE Zotero contact: a delta refresh after the cached
+          // library is in memory. Label it so it is not confused with the
+          // cache load above.
+          this.setStatusBarMessage('Refreshing from Zotero…');
+          void this.traceStartup('bib:refresh:start');
+          bibManager
+            .refreshGlobalZBib()
+            .then(() => {
+              this.setStatusBarIdle();
+              return this.traceStartup('bib:refresh:done');
+            })
+            .catch((e) => {
+              this.setStatusBarIdle();
+              void this.traceStartup('bib:refresh:failed');
+              console.error(e);
+            });
         }
       })
       .catch((e) => {
@@ -548,7 +632,21 @@ export default class ReferenceList extends Plugin {
       this._lastAwayAt = Date.now();
     });
     this.tooltipManager = new TooltipManager(this);
-    this.registerMarkdownPostProcessor(processCiteKeys(this));
+    const citePostProcessor = processCiteKeys(this);
+    this.registerMarkdownPostProcessor((el, ctx) => {
+      const startedAt = Date.now();
+      try {
+        citePostProcessor(el, ctx);
+      } finally {
+        const ms = Date.now() - startedAt;
+        if (ms >= 20) {
+          void this.traceStartup('post:citekeys', {
+            ms,
+            path: ctx.sourcePath,
+          });
+        }
+      }
+    });
     this.registerEditorExtension([
       bibManagerField.init(() => this.bibManager),
       citeKeyCacheField,
@@ -571,6 +669,17 @@ export default class ReferenceList extends Plugin {
     });
 
     this.initPromise.resolve();
+    void this.traceStartup('onload:done');
+    this.registerInterval(
+      window.setInterval(() => {
+        // Weekly background maintenance. Never tied to startup.
+        this.requestLibraryLoad();
+        void this.maintainVault();
+        void this.bibManager.initPromise.promise
+          .then(() => this.bibManager.refreshGlobalZBib())
+          .catch((e) => console.warn('[sw:main] weekly refresh failed', e));
+      }, 7 * 24 * 60 * 60 * 1000)
+    );
     this.app.workspace.trigger('parse-style-settings');
 
     // Auto-open the reference panel on first launch or on mobile (where workspace
@@ -586,19 +695,43 @@ export default class ReferenceList extends Plugin {
     // (e.g. on every app start / plugin enable). The user wants the panel
     // available without running "Show reference list" after each restart.
     this.app.workspace.onLayoutReady(() => {
-      const hasLeaf = this.app.workspace.getLeavesOfType(viewType).length > 0;
-      if (!hasLeaf) {
-        void this.initLeaf();
+      void this.traceStartup('onLayoutReady');
+      this.layoutReady = true;
+      const waiters = this.layoutReadyWaiters;
+      this.layoutReadyWaiters = [];
+      waiters.forEach((resolve) => resolve());
+      try {
+        const hasLeaf = this.app.workspace.getLeavesOfType(viewType).length > 0;
+        if (!hasLeaf) {
+          void this.initLeaf().catch((e) =>
+            this.traceStartup('error:initLeaf', {
+              stack: String((e as Error)?.stack ?? e),
+            }),
+          );
+        }
+        this.checkConflictingPlugins();
+        void this.applyPendingSetup().catch((e) =>
+          this.traceStartup('error:applyPendingSetup', {
+            stack: String((e as Error)?.stack ?? e),
+          }),
+        );
+        // Everything else is NOT needed to render the active note, so it is
+        // queued to run one job at a time after the app has settled — never
+        // inside the startup burst. (It used to run here, all at once, which
+        // made launch slow while enabling the plugin later did not.)
+        this.scheduleStartupWork();
+        // Load the saved library shortly AFTER the focused note paints;
+        // rendering must never wait for it.
+        window.setTimeout(() => this.requestLibraryLoad(), 3000);
+        this.initAuthorVariantTracker();
+        this.refreshAnnotationCalloutIcons();
+        window.setTimeout(() => this.refreshAnnotationCalloutIcons(), 1500);
+      } catch (e) {
+        void this.traceStartup('error:onLayoutReady', {
+          stack: String((e as Error)?.stack ?? e),
+        });
+        console.error('[sw:startup] onLayoutReady failed', e);
       }
-      this.checkConflictingPlugins();
-      void this.applyPendingSetup();
-      // Startup work that must run on EVERY launch. It cannot live in
-      // `initLeaf`: the reference-list leaf is usually restored from the last
-      // session, so `initLeaf` returns early and never reaches it.
-      void this.runStartupTasks();
-      this.initAuthorVariantTracker();
-      this.refreshAnnotationCalloutIcons();
-      window.setTimeout(() => this.refreshAnnotationCalloutIcons(), 1500);
     });
 
     // A callout's icon is set once, when it renders. Re-apply it when a note is
@@ -639,6 +772,23 @@ export default class ReferenceList extends Plugin {
     });
 
     this.addCommand({
+      id: 'rebuild-citation-index',
+      name: t('Rebuild citation index'),
+      callback: async () => {
+        this.bibManager.resetCitationIndex();
+        this.persistCitedKeysIndex();
+        const read = await this.bibManager.reconcileCitedKeysIndex();
+        this.persistCitedKeysIndex();
+        new Notice(
+          read > 0
+            ? `ScholarWeft: citation index rebuilt (${read} note${read === 1 ? '' : 's'} scanned).`
+            : 'ScholarWeft: citation index rebuilt (already up to date).',
+          6000
+        );
+      },
+    });
+
+    this.addCommand({
       id: 'open-data-explorer',
       name: t('Open Zotero data explorer'),
       callback: async () => {
@@ -650,6 +800,7 @@ export default class ReferenceList extends Plugin {
       id: 'add-literature-notes',
       name: t('Add Literature Notes/Citations (search and filter)'),
       callback: async () => {
+        this.requestLibraryLoad();
         const { AddLiteratureNotesModal } = await import(
           './modals/addLiteratureNotesModal'
         );
@@ -684,6 +835,7 @@ export default class ReferenceList extends Plugin {
       id: 'create-author-note',
       name: t('Create author note'),
       callback: async () => {
+        this.requestLibraryLoad();
         await this.bibManager.initPromise.promise;
         const index = buildAuthorIndex(this.bibManager.bibCache.values());
         new AuthorSuggestModal(this, index).open();
@@ -800,6 +952,8 @@ export default class ReferenceList extends Plugin {
       id: 'create-missing-lit-notes-note',
       name: t('Create literature notes for citations lacking notes (current note)'),
       callback: async () => {
+        this.requestLibraryLoad();
+        await this.bibManager.initPromise.promise;
         const view = this.app.workspace.getActiveViewOfType(MarkdownView);
         if (!view?.file) return;
         const progress = new Notice('Creating literature notes…', 0) as ProgressNotice;
@@ -827,6 +981,9 @@ export default class ReferenceList extends Plugin {
       id: 'create-missing-lit-notes-vault',
       name: t('Create literature notes for citations lacking notes (vault)'),
       callback: async () => {
+        this.requestLibraryLoad();
+        await this.bibManager.initPromise.promise;
+        await this.ensureCitedKeysIndex();
         const progress = new Notice('Creating literature notes…', 0) as ProgressNotice;
         // Force the progress bar visible immediately (indeterminate until the
         // first item completes).
@@ -958,7 +1115,6 @@ export default class ReferenceList extends Plugin {
         debounce(
           async (file) => {
             await this.initPromise.promise;
-            await this.bibManager.initPromise.promise;
 
             const activeView = app.workspace.getActiveViewOfType(MarkdownView);
             if (activeView && file === activeView.file) {
@@ -977,7 +1133,9 @@ export default class ReferenceList extends Plugin {
         debounce(
           async (leaf) => {
             await this.initPromise.promise;
-            await this.bibManager.initPromise.promise;
+            // Leave the panel showing "Loading" until startup + library load
+            // are done; don't flash "No citations found" during startup.
+            if (!this.panelRenderReady) return;
 
             app.workspace.iterateRootLeaves((rootLeaf) => {
               if (rootLeaf === leaf) {
@@ -1001,7 +1159,6 @@ export default class ReferenceList extends Plugin {
         debounce(
           async (file, oldPath) => {
             await this.initPromise.promise;
-            await this.bibManager.initPromise.promise;
 
             if (isBibliographyFile(file)) {
               await this.updateBibliographyFrontmatter(oldPath, file.path);
@@ -1063,6 +1220,7 @@ export default class ReferenceList extends Plugin {
         debounce(
           async (file) => {
             if (!(file instanceof TFile)) return;
+            if (!this.panelRenderReady) return;
             await this.bibManager.updateCitedKeysIndex(file);
             const up = this.app.metadataCache.getFileCache(file)?.frontmatter?.['up'];
             const upValues = typeof up === 'string' ? [up] : Array.isArray(up) ? up : [];
@@ -1090,6 +1248,10 @@ export default class ReferenceList extends Plugin {
     this.registerEvent(
       app.vault.on('create', (file) => {
         if (!(file instanceof TFile)) return;
+        // Files emitted as "created" while Obsidian loads the vault are not
+        // user-created; reading them (e.g. huge @citekey transcriptions) is a
+        // startup read storm. Only act on real creations after startup.
+        if (!this.panelRenderReady) return;
         void maybeImportClickedCitekey(this, file);
         void maybeAutoCreateAuthorNote(this, file);
         // Templater may apply its basic-note template after the author page is
@@ -1122,8 +1284,8 @@ export default class ReferenceList extends Plugin {
       this.setStatusBarLoading();
 
       await this.initPromise.promise;
-      await this.bibManager.initPromise.promise;
-
+      // Do not wait for the (deferred) Zotero library: the active note paints
+      // from its persisted citation cache, and the load re-renders when done.
       this.setStatusBarIdle();
       // The first reading-mode render runs before the bib engine is ready, so
       // the post-processor has no cache and leaves container citations as raw
@@ -1464,7 +1626,6 @@ export default class ReferenceList extends Plugin {
     }
 
     await this.initPromise.promise;
-    await this.bibManager.initPromise.promise;
 
     const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (activeView) {
@@ -1535,7 +1696,8 @@ export default class ReferenceList extends Plugin {
     if (this.authorVariantTracker) return;
     const tracker = new AuthorVariantTracker(this);
     this.authorVariantTracker = tracker;
-    void tracker.init();
+    // `init()` scans every markdown file; defer it off the startup burst.
+    this.deferAfterStartup('Author variants', () => tracker.init());
     this.registerEvent(
       this.app.metadataCache.on('changed', (file) => tracker.onChange(file))
     );
@@ -1555,33 +1717,124 @@ export default class ReferenceList extends Plugin {
     );
   }
 
-  private async runStartupTasks(): Promise<void> {
-    await this.initPromise.promise;
-    await this.bibManager.initPromise.promise;
+  /** Jobs queued to run after the app has settled (see `deferAfterStartup`). */
+  private deferredStartupJobs: Array<{
+    label: string;
+    run: () => Promise<void>;
+  }> = [];
+  private deferredStartupRunning = false;
+  private deferredStartupTimer: number | null = null;
 
-    // Rename the legacy `zotero-key` property to `sw-zotero-id` before anything
-    // else reads note identity, so ZotLit stops claiming ScholarWeft's notes.
-    // Then offer ONCE to take over any notes another plugin created: the
-    // automatic update skips those silently (it never opens a modal mid-batch),
-    // so this review is the only place the user is asked.
-    void (async () => {
-      try {
-        await this.migrateLegacyStableKeys();
-        await this.reviewNonSwNotes();
-      } catch (e) {
-        console.warn('[sw:migrate] legacy key migration failed', e);
+  /** Resolves when Obsidian's workspace layout is ready (or immediately if it is). */
+  private layoutReady = false;
+  private layoutReadyWaiters: Array<() => void> = [];
+  private async whenLayoutReady(): Promise<void> {
+    if (this.layoutReady) return;
+    await new Promise<void>((resolve) => this.layoutReadyWaiters.push(resolve));
+  }
+
+  /**
+   * The panel opens at layout (cheap) but renders its contents only after the
+   * library load has finished, so it never competes with startup or blanks.
+   */
+  private panelRenderReady = false;
+
+  /** Resolved only when something actually needs the library (never at startup). */
+  private readonly libraryRequest = new PromiseCapability<void>();
+
+  /** Ask for the Zotero library to load in the background (idempotent). */
+  requestLibraryLoad(): void {
+    if (!this.libraryRequest.settled) this.libraryRequest.resolve();
+  }
+
+  private readonly traceStart = Date.now();
+
+  /** TEMPORARY: append one startup timing line (remove after diagnosis). */
+  async traceStartup(label: string, extra?: Record<string, unknown>): Promise<void> {
+    if (!SW_STARTUP_TRACE) return;
+    try {
+      await this.app.vault.adapter.append(
+        SW_TRACE_PATH,
+        `${new Date().toISOString()} +${Date.now() - this.traceStart}ms ${label}${extra ? ' ' + JSON.stringify(extra) : ''}\n`,
+      );
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Queue work that is NOT needed to render the active note.
+   *
+   * It runs one job at a time after a settle delay, so whole-vault passes never
+   * compete with Obsidian's startup. Safe to call at any time (a settings-driven
+   * index rebuild uses it too); jobs added while the queue drains are picked up.
+   */
+  private deferAfterStartup(
+    label: string,
+    run: () => Promise<void>,
+    delayMs: number = DEFERRED_STARTUP_DELAY_MS
+  ): void {
+    this.deferredStartupJobs.push({ label, run });
+    if (this.deferredStartupRunning || this.deferredStartupTimer != null) return;
+    this.deferredStartupTimer = window.setTimeout(() => {
+      this.deferredStartupTimer = null;
+      void this.drainDeferredStartup();
+    }, delayMs);
+  }
+
+  private async drainDeferredStartup(): Promise<void> {
+    if (this.deferredStartupRunning) return;
+    this.deferredStartupRunning = true;
+    try {
+      // Give the library a bounded chance to become render-ready, but never
+      // wait on Zotero: the cached library already lets notes render.
+      await Promise.race([
+        this.bibManager?.initPromise.promise ?? Promise.resolve(),
+        new Promise<void>((resolve) =>
+          window.setTimeout(resolve, DEFERRED_LIBRARY_WAIT_MS)
+        ),
+      ]);
+      while (this.deferredStartupJobs.length) {
+        const job = this.deferredStartupJobs.shift()!;
+        const startedAt = Date.now();
+        await this.traceStartup(`job:start ${job.label}`);
+        try {
+          await job.run();
+        } catch (e) {
+          await this.traceStartup(`job:error ${job.label}`, {
+            stack: String((e as Error)?.stack ?? e),
+          });
+          console.warn(`[sw:deferred] ${job.label} failed`, e);
+        }
+        await this.traceStartup(`job:end ${job.label}`, {
+          ms: Date.now() - startedAt,
+        });
+        // Let the UI breathe between jobs.
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       }
-    })();
-    // …and keep checking: a note can lose its id (or arrive from another plugin)
-    // at any point in a session, and nothing else revisits it until the next
-    // launch. Silent for a standing choice; at most one prompt per session.
-    this.scheduleNonSwNotesReview();
-    // Rebuild the citation index on startup if the persisted one is missing,
-    // empty, or stale — otherwise a failed load would silently shrink it.
-    void this.ensureCitedKeysIndex();
-    // Template staleness: record the CURRENT template in the timeline (always —
-    // even if updates are declined, so re-enabling catches up), then offer.
-    void (async () => {
+    } finally {
+      this.deferredStartupRunning = false;
+      // A job queued while we were draining still needs to run.
+      if (this.deferredStartupJobs.length && this.deferredStartupTimer == null) {
+        this.deferredStartupTimer = window.setTimeout(() => {
+          this.deferredStartupTimer = null;
+          void this.drainDeferredStartup();
+        }, 0);
+      }
+    }
+  }
+
+  /**
+   * Schedule the whole-vault startup passes. None of this is required to render
+   * the current note; it runs after startup, sequentially, chunked, so launch
+   * is not conditional on it.
+   */
+  private scheduleStartupWork(): void {
+    // Startup does NO vault-wide work. The library is requested ~3 s after
+    // layout (so the focused note paints first); the legacy-key migration,
+    // unmanaged-note review, and citation index are weekly/on-demand. Only
+    // cheap per-note checks remain here.
+    this.deferAfterStartup('Template check', async () => {
       try {
         const src = await readTemplate(this);
         const changed = await this.bibManager.recordCurrentTemplate(src ?? '');
@@ -1589,22 +1842,41 @@ export default class ReferenceList extends Plugin {
       } catch (e) {
         console.warn('[sw:template] startup record failed', e);
       }
-    })();
-    // File any group-library notes under their library folder. Runs after the
-    // library is loaded (below), and again after every refresh — not a one-shot
-    // startup timer, which could fire before groups were known and then record
-    // itself as done.
-    window.setTimeout(() => {
-      void this.offerGroupNoteMove();
-    }, 4000);
+    });
+    this.deferAfterStartup('Group-note folders', () => this.offerGroupNoteMove());
+  }
 
-    // Background warm-up: pre-render citations for files not currently open
-    // so the first open of any cited note is instant. Safe to run while the
-    // user works (each render is fast; small yields keep the UI responsive;
-    // PDF lookups are skipped while warming).
-    window.setTimeout(() => {
-      void this.bibManager.warmCitedFiles();
-    }, 2500);
+  /** Vault-wide maintenance: weekly and on demand. Never on startup. */
+  private async maintainVault(): Promise<void> {
+    await this.migrateLegacyStableKeys();
+    await this.reviewNonSwNotes();
+    await this.ensureCitedKeysIndex();
+  }
+
+  private citationRebuildTimer: number | null = null;
+
+  /**
+   * Reset and rebuild the citation index after the scope settings change. The
+   * empty, watermark-0 index is persisted so a restart rebuilds from scratch
+   * rather than trusting the previous scope's on-disk index.
+   *
+   * Debounced: the settings fields fire on every keystroke, and resetting the
+   * index per character would thrash the disk and start a scan each time.
+   */
+  scheduleCitationIndexRebuild(): void {
+    if (this.citationRebuildTimer != null) {
+      window.clearTimeout(this.citationRebuildTimer);
+    }
+    this.citationRebuildTimer = window.setTimeout(() => {
+      this.citationRebuildTimer = null;
+      this.bibManager.resetCitationIndex();
+      this.persistCitedKeysIndex();
+      this.deferAfterStartup(
+        'Rebuild citation index',
+        () => this.ensureCitedKeysIndex(),
+        0
+      );
+    }, 1200);
   }
 
   revealLeaf() {
@@ -1716,8 +1988,7 @@ export default class ReferenceList extends Plugin {
       // OTHER name — another plugin's scheme — point the import path at THIS
       // file, so it adopts it in place and renames it to `@citekey.md` rather
       // than writing a duplicate beside it.
-      const conventional =
-        file.basename.startsWith('@') && file.basename.slice(1) === citekey;
+      const conventional = citekeyFromBasename(file.basename) === citekey;
       if (!conventional) adoptPath = file.path;
     }
 
@@ -2003,7 +2274,7 @@ export default class ReferenceList extends Plugin {
           if (stable) ck = this.findCitekeyByStableKey(stable);
         }
       }
-      if (!ck && f.basename.startsWith('@')) ck = f.basename.slice(1);
+      if (!ck) ck = citekeyFromBasename(f.basename);
       if (!ck || !citekeys.has(ck) || seen.has(f.path)) continue;
       // ZotLit-managed notes: only when explicitly told to convert, so a batch
       // never opens a modal.
@@ -2678,8 +2949,15 @@ export default class ReferenceList extends Plugin {
     if (!this.bibManager.citedKeysIndexDirty) return;
     // Never write an index that hasn't been fully built (mdCount 0 means the
     // persisted index failed to load or was never built). Writing it would
-    // clobber a good on-disk index with a near-empty one.
-    if (this.bibManager.indexMdCount <= 0) return;
+    // clobber a good on-disk index with a near-empty one. The one exception is
+    // a deliberate reset (scope change), which must persist its empty,
+    // watermark-0 state so the next launch rebuilds.
+    if (
+      this.bibManager.indexMdCount <= 0 &&
+      !this.bibManager.citationIndexForcePersist
+    ) {
+      return;
+    }
     try {
       const path = normalizePath(`${this.cacheDir}/cited-keys.json`);
       if (!(await this.app.vault.adapter.exists(normalizePath(this.cacheDir)))) {
@@ -2690,6 +2968,7 @@ export default class ReferenceList extends Plugin {
         JSON.stringify(this.bibManager.serializeCitedKeysIndex())
       );
       this.bibManager.citedKeysIndexDirty = false;
+      this.bibManager.citationIndexForcePersist = false;
     } catch (e) {
       console.warn('[lc] persistCitedKeysIndex: error', e);
     }
@@ -2764,6 +3043,8 @@ export default class ReferenceList extends Plugin {
    * files are configured (those are not part of the Zotero delta).
    */
   private async refreshBibliography(): Promise<void> {
+    this.requestLibraryLoad();
+    await this.bibManager.initPromise.promise;
     const bibManager = this.bibManager;
     const hasBibFiles = (this.settings.bibliographyPaths?.length ?? 0) > 0;
     if (this.settings.pullFromZotero && !hasBibFiles) {
@@ -3425,6 +3706,9 @@ export default class ReferenceList extends Plugin {
   };
 
   processReferences = async () => {
+    // The panel exists from layout but renders only once startup and the saved
+    // library load are finished; before that it shows its loading message.
+    if (!this.layoutReady || !this.panelRenderReady) return;
     const run = ++this.processReferencesRun;
     const isCurrent = () => run === this.processReferencesRun;
     const { settings, view } = this;

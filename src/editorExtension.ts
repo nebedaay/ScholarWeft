@@ -20,8 +20,12 @@ import {
 import {
   RenderedCitation,
   SegmentType,
+  CitationSegments,
+  Segment,
   getCitationSegments,
+  getCitations,
 } from './parser/parser';
+import { LinePart, splitGroupByLine } from './citationLines';
 import { BibManager, FileCache } from './bib/bibManager';
 import { matchRendered, onlyValType } from './citationMatch';
 import {
@@ -277,6 +281,132 @@ export const citeKeyPlugin = ViewPlugin.fromClass(
 
       const matched = new Set<RenderedCitation>();
 
+      /**
+       * Rebuild a merged reference run for ONE line: keep that line's citations
+       * (their ids index the per-key CSL cache) and drop the other lines'.
+       */
+      const renderedForPart = (
+        part: LinePart,
+        merged: RenderedCitation
+      ): RenderedCitation => {
+        const segs = part.segs as CitationSegments;
+        segs.reference = true;
+        return {
+          ...getCitations(segs),
+          reference: true,
+          val: '',
+          note: merged.note,
+          noteIndex: merged.noteIndex,
+        };
+      };
+
+      /**
+       * Emit the replace widget for one citation range. `segs` / `cite` cover
+       * only the text between `start` and `end` (one line at most — the caller
+       * splits multi-line runs with `splitGroupByLine`), so the decoration never
+       * spans a line break.
+       */
+      const addWidget = (
+        segs: Segment[],
+        cite: RenderedCitation,
+        start: number,
+        end: number
+      ) => {
+        let linkText: string | undefined;
+        let hasLitNote = false;
+        let isWikilink = false;
+
+        // Per-member state (one entry per key segment, in citation order):
+        // whether that member is a [[@key]] wikilink and whether a literature
+        // note exists for it. Lets the widget render a multi-work container with
+        // per-member styling, so a glance at "[ (A); (B); (C) ]" shows which
+        // works are linked / unlinked / unimported.
+        const memberStates: {
+          key: string;
+          isWikilink: boolean;
+          hasLitNote: boolean;
+        }[] = [];
+
+        // A citation is a "wikilink" when its syntax is [[@key]] rather than a
+        // plain [@citekey] bracket. The syntax tree marks wikilink ranges with
+        // the hmd-internal-link token. For single citations the CENTER of the
+        // range lands inside the wikilink; for multi-work containers
+        // ([ [[@a]]; [[@b]] ]) the center falls between the links, so probe
+        // every key segment instead.
+        let firstWikilinkTarget: string | undefined;
+
+        // Determine which members are [[@key]] wikilinks by scanning the actual
+        // document text of the citation range. (We cannot probe the syntax tree
+        // at each key segment: the alias-expansion position map collapses ALL
+        // container member positions onto the container's opening '[' —
+        // verified — so resolveInner lands on a bare bracket, never on
+        // hmd-internal-link.)
+        const rangeText = view.state.sliceDoc(start, end);
+        const wikilinkKeys = new Set<string>();
+        // A citation wikilink is [[@key]] or [[@key|alias]]. A target like
+        // "@key - transcription" (space after the key — the vault's convention
+        // for derived files) is NOT a citation link, so the key must be
+        // immediately followed by | or ].
+        const wlRe = /\[\[@([^|\]\s]+)(?=[|\]])/g;
+        let wm: RegExpExecArray | null;
+        while ((wm = wlRe.exec(rangeText))) {
+          wikilinkKeys.add(wm[1]);
+          if (!firstWikilinkTarget) {
+            const full = wm[0];
+            const target = full.match(/^\[\[([^|\]]+)/)?.[1];
+            firstWikilinkTarget = target ?? full;
+          }
+        }
+
+        for (const seg of segs) {
+          if (seg.type !== SegmentType.key) continue;
+          const segIsLink = wikilinkKeys.has(seg.val);
+          const resolved = getLitNoteForCitekey(
+            seg.val,
+            obsView?.file?.path ?? '',
+            bibManager.plugin.app
+          );
+          memberStates.push({
+            key: seg.val,
+            isWikilink: segIsLink,
+            hasLitNote: !!resolved,
+          });
+          if (segIsLink) isWikilink = true;
+          if (resolved) hasLitNote = true;
+        }
+        if (firstWikilinkTarget) {
+          linkText = firstWikilinkTarget;
+        } else if (settings.renderCitationsAsLinks) {
+          // Plain bracket citation: navigate to the first key's note when it
+          // resolves, else the @citekey fallback.
+          const first = memberStates[0];
+          if (first) {
+            linkText = first.hasLitNote ? first.key : '@' + first.key;
+          }
+        }
+
+        // Full-reference groups render the CSL entry text (from the file's
+        // cached bibliography) instead of the citation string.
+        const referenceHtml = cite.reference
+          ? cite.citations.map((c) => citekeyCache?.citeBibMap?.get(c.id) ?? '')
+          : [];
+
+        b.add(
+          start,
+          end,
+          citeDeco(
+            bibManager.plugin.app,
+            cite,
+            obsView?.file.path,
+            linkText,
+            hasLitNote,
+            isWikilink,
+            memberStates,
+            referenceHtml
+          )
+        );
+      };
+
       for (const { from, to } of view.visibleRanges) {
         const range = view.state.sliceDoc(from, to);
         const segments = getCitationSegments(
@@ -296,119 +426,44 @@ export const citeKeyPlugin = ViewPlugin.fromClass(
             matched.add(rendered);
           }
 
-          if (isLivePreview) {
-            if (rendered) {
-              const start = from + match[0].from;
-              const end = from + match[match.length - 1].to;
+          if (isLivePreview && rendered) {
+            // A run merged ACROSS lines (one reference per line) is emitted as
+            // one widget per line — CodeMirror forbids a plugin replace
+            // decoration that covers a line break. See splitGroupByLine.
+            const parts = splitGroupByLine(view.state.doc, match, from);
 
-              let linkText: string;
-              let hasLitNote = false;
-              let isWikilink = false;
+            // Show the raw source while the cursor/selection touches the run.
+            // Checked once for the WHOLE run so a long reference list does not
+            // flip half of itself back to raw text when the cursor sits in it.
+            const runStart = from + match[0].from;
+            const runEnd = from + match[match.length - 1].to;
+            const selectionClear = view.state.selection.ranges.every((r) => {
+              return (
+                !(runStart >= r.from && runEnd <= r.to) &&
+                !(
+                  (r.from >= runStart && r.from <= runEnd) ||
+                  (r.to >= runStart && r.to <= runEnd)
+                )
+              );
+            });
 
-              // Per-member state (one entry per key segment, in citation
-              // order): whether that member is a [[@key]] wikilink and whether
-              // a literature note exists for it. Lets the widget render a
-              // multi-work container with per-member styling, so a glance at
-              // "[ (A); (B); (C) ]" shows which works are linked / unlinked /
-              // unimported.
-              const memberStates: {
-                key: string;
-                isWikilink: boolean;
-                hasLitNote: boolean;
-              }[] = [];
-
-              // A citation is a "wikilink" when its syntax is [[@key]] rather
-              // than a plain [@citekey] bracket. The syntax tree marks wikilink
-              // ranges with the hmd-internal-link token. For single citations
-              // the CENTER of the range lands inside the wikilink; for
-              // multi-work containers ([ [[@a]]; [[@b]] ]) the center falls
-              // between the links, so probe every key segment instead.
-              let firstWikilinkTarget: string | undefined;
-
-              // Determine which members are [[@key]] wikilinks by scanning the
-              // actual document text of the citation range. (We cannot probe
-              // the syntax tree at each key segment: the alias-expansion
-              // position map collapses ALL container member positions onto the
-              // container's opening '[' — verified — so resolveInner lands on a
-              // bare bracket, never on hmd-internal-link.)
-              const rangeText = view.state.sliceDoc(start, end);
-              const wikilinkKeys = new Set<string>();
-              // A citation wikilink is [[@key]] or [[@key|alias]]. A target
-              // like "@key - transcription" (space after the key — the vault's
-              // convention for derived files) is NOT a citation link, so the
-              // key must be immediately followed by | or ].
-              const wlRe = /\[\[@([^|\]\s]+)(?=[|\]])/g;
-              let wm: RegExpExecArray | null;
-              while ((wm = wlRe.exec(rangeText))) {
-                wikilinkKeys.add(wm[1]);
-                if (!firstWikilinkTarget) {
-                  const full = wm[0];
-                  const target = full.match(/^\[\[([^|\]]+)/)?.[1];
-                  firstWikilinkTarget = target ?? full;
-                }
-              }
-
-              for (const seg of match) {
-                if (seg.type !== SegmentType.key) continue;
-                const segIsLink = wikilinkKeys.has(seg.val);
-                const resolved = getLitNoteForCitekey(
-                  seg.val,
-                  obsView?.file?.path ?? '',
-                  bibManager.plugin.app
+            // Per-line widgets are only sound for REFERENCE groups: their
+            // entries come from the per-citekey CSL cache, so each line's slice
+            // renders exactly like reading mode. An in-text run split across
+            // lines has a single rendered value for the whole run and nothing
+            // per-member to slice, so it keeps the raw-text marks below (a
+            // soft-wrapped citation run is rare; a broken reference list, one
+            // entry per line, was the common case).
+            if (selectionClear && (parts.length === 1 || rendered.reference)) {
+              for (const part of parts) {
+                addWidget(
+                  part.segs,
+                  parts.length === 1 ? rendered : renderedForPart(part, rendered),
+                  part.from,
+                  part.to
                 );
-                memberStates.push({
-                  key: seg.val,
-                  isWikilink: segIsLink,
-                  hasLitNote: !!resolved,
-                });
-                if (segIsLink) isWikilink = true;
-                if (resolved) hasLitNote = true;
               }
-              if (firstWikilinkTarget) {
-                linkText = firstWikilinkTarget;
-              } else if (settings.renderCitationsAsLinks) {
-                // Plain bracket citation: navigate to the first key's note
-                // when it resolves, else the @citekey fallback.
-                const first = memberStates[0];
-                if (first) {
-                  linkText = first.hasLitNote ? first.key : '@' + first.key;
-                }
-              }
-
-              if (
-                view.state.selection.ranges.every((r) => {
-                  return (
-                    !(start >= r.from && end <= r.to) &&
-                    !(
-                      (r.from >= start && r.from <= end) ||
-                      (r.to >= start && r.to <= end)
-                    )
-                  );
-                })
-              ) {
-                // Full-reference groups render the CSL entry text (from the
-                // file's cached bibliography) instead of the citation string.
-                const referenceHtml = rendered.reference
-                  ? rendered.citations.map(
-                      (c) => citekeyCache?.citeBibMap?.get(c.id) ?? ''
-                    )
-                  : [];
-                b.add(
-                  start,
-                  end,
-                  citeDeco(
-                    bibManager.plugin.app,
-                    rendered,
-                    obsView?.file.path,
-                    linkText,
-                    hasLitNote,
-                    isWikilink,
-                    memberStates,
-                    referenceHtml
-                  )
-                );
-                continue;
-              }
+              continue;
             }
           }
 

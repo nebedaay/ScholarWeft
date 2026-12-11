@@ -1376,13 +1376,15 @@ describe('cited-keys index reconciliation', () => {
     vault.read = jest.fn(async (f: any) => contents[f.path] ?? '');
   }
 
-  it('reads every indexable file when no watermark is persisted (v1/migration)', async () => {
-    const { manager } = makeManager([]);
+  it('reads every in-scope file when no watermark is persisted (v1/migration)', async () => {
+    // The scope is now configurable; `_*` reproduces the old "_N folders only"
+    // behaviour, so a vault-root note is out of scope.
+    const { manager } = makeManager([], { citationIndexInclude: '_*' });
     setVault(
       [
         tfile('_1 Notes/a.md', 1000),
         tfile('_2 Bib/b.md', 1000),
-        tfile('root.md', 1000), // not in an _N folder — never indexed
+        tfile('root.md', 1000), // excluded by the include scope
       ],
       {
         '_1 Notes/a.md': 'cite [@smith2020]',
@@ -1400,6 +1402,41 @@ describe('cited-keys index reconciliation', () => {
     expect(manager.citedKeysByFile.has('_2 Bib/b.md')).toBe(false);
     expect(manager.citedKeysByFile.has('root.md')).toBe(false);
     expect(manager.citedKeysBuiltAt).toBeGreaterThan(0);
+  });
+
+  it('indexes every markdown file when the include scope is empty', async () => {
+    const { manager } = makeManager([]); // citationIndexInclude defaults to ''
+    setVault(
+      [tfile('_1 Notes/a.md', 1000), tfile('root.md', 1000)],
+      {
+        '_1 Notes/a.md': 'cite [@smith2020]',
+        'root.md': 'also [@doe2021]',
+      }
+    );
+
+    const read = await manager.reconcileCitedKeysIndex();
+
+    expect(read).toBe(2);
+    expect(manager.citedKeysByFile.get('root.md')).toEqual(new Set(['doe2021']));
+  });
+
+  it('excludes folders matched by the exclude scope', async () => {
+    const { manager } = makeManager([], {
+      citationIndexInclude: '_*',
+      citationIndexExclude: '_7 Sources',
+    });
+    setVault(
+      [tfile('_1 Notes/a.md', 1000), tfile('_7 Sources/x.md', 1000)],
+      {
+        '_1 Notes/a.md': 'cite [@smith2020]',
+        '_7 Sources/x.md': 'source text',
+      }
+    );
+
+    const read = await manager.reconcileCitedKeysIndex();
+
+    expect(read).toBe(1);
+    expect(manager.citedKeysByFile.has('_7 Sources/x.md')).toBe(false);
   });
 
   it('re-reads only files newer than the watermark and trusts the rest', async () => {

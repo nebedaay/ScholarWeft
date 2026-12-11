@@ -1,10 +1,13 @@
 {
   "name": "scholar-weft",
-  "version": "0.5.9",
+  "version": "0.6.0",
   "description": "ScholarWeft for Obsidian — weaves Zotero references into Obsidian's linked-note universe with linked citations, a live reference sidebar, and a book compiler that exports to Word.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
+    "check:obsidian": "npm run check-types && npm run lint && npm run check-md && node tools/check-manifest.mjs",
+    "check": "npm run check:obsidian && npm test",
+    "prebuild": "npm run check:obsidian",
     "build": "node esbuild.config.mjs production",
     "deploy": "npm run build && cp main.js manifest.json styles.css \"${SW_PLUGIN_DIR:?set SW_PLUGIN_DIR to your vault's .obsidian/plugins/scholar-weft folder}\"/",
     "deploy:dev": "npm run build && node tools/deploy-dev.mjs",

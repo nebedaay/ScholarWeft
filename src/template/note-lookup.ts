@@ -74,7 +74,7 @@ export function unmanagedNoteCitekey(
   fm: Record<string, unknown> | undefined | null
 ): string | null {
   const prop = typeof fm?.citekey === 'string' && fm.citekey ? fm.citekey : null;
-  const fromName = basename.startsWith('@') ? basename.slice(1) : null;
+  const fromName = citekeyFromBasename(basename);
   const candidate = prop ?? fromName;
   return candidate || null;
 }

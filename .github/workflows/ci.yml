@@ -18,5 +18,7 @@ jobs:
           node-version: "20"
           cache: "npm"
       - run: npm ci
-      - run: npm run check-types
-      - run: npm test
+      # Types + Obsidian review lint + doc formatting + manifest validity + tests.
+      - run: npm run check
+      # Prove it actually builds (its `prebuild` re-runs the fast checks).
+      - run: npm run build

@@ -22,6 +22,8 @@ jobs:
           node-version: "20"
           cache: "npm"
       - run: npm ci
+      # Never publish assets that would fail the community review.
+      - run: npm run check
       - run: npm run build
       # ── Channel handling ────────────────────────────────────────────────────
       # A STABLE tag is a bare `x.y.z` and MUST equal the committed manifest

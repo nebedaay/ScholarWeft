@@ -32,6 +32,15 @@ The export dialogue can additionally apply a style to a single export without ch
 - **Hide links in references** — replace the link text in the reference list with a compact icon to save space.
 - **Show PDF links in references** — add an "open PDF" button per reference (off by default; opening the item in Zotero already reveals all attachments).
 
+## Citation index scope
+
+ScholarWeft keeps a persistent index of every note that contains a citekey, so features such as *Create literature notes for citations lacking notes* never have to re-read the whole vault. Two settings decide which folders are scanned:
+
+- **Folders to index for citations** — comma-separated glob patterns relative to the vault root. `*` matches within one folder name and `**` matches across folders. Leave it empty to index every folder. Example: `_*` indexes every top-level folder whose name starts with an underscore.
+- **Folders excluded from the citation index** — comma-separated glob patterns that are always skipped, applied after the include list.
+
+A pattern matches a folder and everything under it, so `_7 Sources` excludes that folder's whole tree. Changing either setting rebuilds the index in the background; **Rebuild citation index** does it on demand. The index is a cache: none of it is needed to render a note, and the scan never runs during startup.
+
 ## Decoration and tooltips
 
 - **Citation decoration** — colour-codes citations so you can tell at a glance whether a work has a literature note; sub-options choose the colours.

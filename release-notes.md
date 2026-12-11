@@ -1,21 +1,29 @@
-ScholarWeft 0.5.9 refines linked citations, literature-note updates, and bibliography search.
+ScholarWeft 0.6.0 makes startup fast by moving vault-wide work into the background, and adds a configurable scope for the citation index.
 
-### Linked citations
+### Startup
 
-The narrative form no longer needs a space before its dash: `[[@key|@-]]` is now the same as `[[@key|@ -]]`, and it works with a locator (`[[@key|@-, p. 6]]`). A lone `-` is now shorthand for the suppress-author form: `[[@key|-]]` is the same as `[[@key|-@]]`; for a suppressed-author citation with a locator, keep using `[[@key|-@, p. 6]]`. Both forms work in live preview, reading mode, and export. The [linked-citation syntax guide](https://github.com/nebedaay/ScholarWeft/blob/main/docs/linked-citations.md) has the updated table.
+Obsidian no longer waits for ScholarWeft. On launch the plugin loads only the small saved citation-render cache it needs to draw citations in the note you have open, then finishes; the Zotero library is read from its saved copy a few seconds later, and the live Zotero check is labelled separately. The previous build reacted to the thousands of `create` events Obsidian emits while loading a large vault, re-reading big notes and attachments and delaying startup by up to a minute. Vault event handlers now do nothing during startup, and the same guard applies when the plugin is enabled or reloaded mid-session.
 
-### Literature notes
+### Loading messages
 
-Manual “Update this literature note” now fetches the item’s current children instead of trusting a cached snapshot, so annotations removed in Zotero are actually removed from the note. Automatic updates now ignore Zotero’s `lastRead` attachment marker when a PDF is opened, including when the children snapshot is missing or stale, so viewing a PDF does not rewrite the note.
+The notice now distinguishes loading the saved library from disk ("loading your saved Zotero library…") from refreshing it live from Zotero ("Refreshing from Zotero…").
 
-Literature notes now receive one default alias — `Author - year - Short Title` (or the title when there is no creator) — rather than three. Add further aliases by hand if you want them.
+### Citation index
 
-When the “Add literature notes/citations” modal is set to **Citations**, it now honours the same **Insert a literature note whenever a linked citation is inserted** preference as the `@` popup. Missing notes are created quietly; existing notes are left alone.
+Which folders ScholarWeft scans for citations is now a setting. **Folders to index for citations** and **Folders excluded from the citation index** accept comma-separated glob patterns (`*` matches within one folder name, `**` matches across folders); leaving the include list empty means the whole vault. A **Rebuild citation index** command is available. The index is reconciled weekly and on demand rather than at startup, and changing either setting rebuilds it in the background.
 
-### Bibliography and search
+### Citekey filenames
 
-“Refresh bibliography” now merges Zotero’s delta and rebuilds the citation engine without clearing the loaded library, so search remains available while it runs. If the delta finds no changes, it retries with a full fetch but still keeps the existing cache in place until the replacement is ready. Returning to Obsidian from Zotero now also handles a focus event that arrives before the window reports focus, so the incremental refresh is less likely to be skipped.
+A citekey note is recognised strictly as `@citekey.md` — one token, no spaces — so derived files such as `@key - transcription - vol. 3.md` are never treated as literature notes. This also stops the click-to-import path from reading those large files.
+
+### Rendering
+
+A note with no citations no longer waits for the library before drawing. Cited notes render from their saved citation cache immediately; if the library has not loaded yet they render unresolved and refresh when it does. A background library load no longer blanks an already-rendered note. The reference panel opens at startup but renders its contents once loading finishes.
+
+### Live preview
+
+Reference lists written one entry per line now render in live preview. CodeMirror refuses a replace decoration that spans a line break, so the merged reference run is split into per-line widgets instead of failing the whole decoration pass.
 
 ### Validation
 
-All 1,163 tests pass, the TypeScript check is clean, and lint reports 0 errors.
+All 1,185 tests pass, the type check is clean, and lint reports 0 errors.

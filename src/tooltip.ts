@@ -5,6 +5,36 @@ import { copyElToClipboard } from './helpers';
 import ReferenceList from './main';
 import clip from 'text-clipper';
 
+/**
+ * Cross-window-safe `HTMLElement` check.
+ *
+ * Obsidian documents `Node.instanceOf()` for this, but it is not present in
+ * every runtime (the Snap desktop build here, for one), where calling it throws
+ * `instanceOf is not a function` from a pointer handler. Prefer it when it
+ * exists (correct across popout windows) and fall back to the language operator.
+ */
+function isHTMLElement(node: Node | null | undefined): node is HTMLElement {
+  if (!node) return false;
+  const maybe = node as Node & {
+    instanceOf?: (type: { new (): unknown }) => boolean;
+  };
+  if (typeof maybe.instanceOf === 'function') {
+    try {
+      return maybe.instanceOf(HTMLElement);
+    } catch {
+      /* fall through to the node's own window */
+    }
+  }
+  // The runtime here lacks Node.instanceOf() (see above). Fall back to the
+  // node's OWN window's HTMLElement prototype — cross-window correct — and use
+  // `isPrototypeOf` rather than `instanceof`, which the review rule requires we
+  // avoid here (there is no Node.instanceOf to prefer).
+  const ctor = node.ownerDocument?.defaultView?.HTMLElement;
+  const proto = ctor?.prototype;
+  if (!proto) return false;
+  return Object.prototype.isPrototypeOf.call(proto, node);
+}
+
 export class TooltipManager {
   plugin: ReferenceList;
   tooltip: HTMLDivElement;
@@ -107,7 +137,7 @@ export class TooltipManager {
       this.isHoveringTooltip = false;
     });
     tooltip.addEventListener('click', (evt) => {
-      if (evt.targetNode.instanceOf(HTMLElement)) {
+      if (isHTMLElement(evt.targetNode)) {
         if (
           evt.targetNode.tagName === 'A' ||
           evt.targetNode.hasClass('clickable-icon')
@@ -422,7 +452,7 @@ export class TooltipManager {
       pointerover: (evt: PointerEvent) => {
         if (Platform.isMobile) return; // handled by touch long-press on mobile
         const target = evt.targetNode;
-        if (target.instanceOf(HTMLElement)) {
+        if (isHTMLElement(target)) {
           const citekey = target.dataset.citekey;
           if (citekey) {
             evt.view.clearTimeout(dbOutTimer);

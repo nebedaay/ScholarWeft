@@ -115,6 +115,7 @@ import {
   type ReconcileNote,
 } from 'src/template/note-lookup';
 import { bodyWithoutFrontmatter, readStableKey } from 'src/template/note-format';
+import { IndexScope } from './index-scope';
 import { setCiteKeyCache } from 'src/editorExtension';
 import equal from 'fast-deep-equal';
 import { t } from 'src/lang/helpers';
@@ -681,7 +682,12 @@ export class BibManager {
    *  for cited works lacking notes") don't re-scan every markdown file. */
   citedKeysByFile: Map<string, Set<string>> = new Map();
   citedKeysIndexDirty = false;
-  /** Number of indexable (_N) markdown files when the index was last built. */
+  /** Compiled include/exclude scope, rebuilt when the settings change. */
+  private indexScope: IndexScope | null = null;
+  private indexScopeKey = '\u0000';
+  /** Set by `resetCitationIndex` so the empty index is written despite mdCount 0. */
+  citationIndexForcePersist = false;
+  /** Number of indexable markdown files when the index was last built. */
   indexMdCount = 0;
   /**
    * Wall-clock ms at which the full set of indexable files was last scanned.
@@ -834,8 +840,13 @@ export class BibManager {
     maxRetries?: number;
   } = {}): Promise<void> {
     const { fromCache = false, onStatus } = opts;
-    const maxRetries = opts.maxRetries ?? 30;
+    // A cached library loads on the first attempt, so this bound only applies
+    // when there is no cache and Zotero is unreachable. Keep it short: rendering
+    // must never wait minutes for a live connection, and the background recovery
+    // probe keeps trying (doubling 15s → 60s) once it gives up.
+    const maxRetries = opts.maxRetries ?? 4;
     const { settings } = this.plugin;
+    await this.plugin?.traceStartup?.('bib:load:begin');
 
     // Fresh load state: renders fall back to the on-demand path until this
     // resolves with data.
@@ -846,7 +857,11 @@ export class BibManager {
     this.bibCache.clear();
     this.bibSourceKeys.clear();
     this.conflictKeys.clear();
-    this.bibEpoch++;
+    // A cache-only load does not change rendering, so do NOT bump bibEpoch (it
+    // is part of every note's render hash; bumping it forced every note to
+    // re-render — i.e. blank then repaint — for a load that changed nothing).
+    if (!fromCache) this.bibEpoch++;
+    await this.plugin?.traceStartup?.('bib:load:cleared');
 
     if (settings.bibliographyPaths?.length) {
       onStatus?.('loading bibliography files…');
@@ -865,9 +880,12 @@ export class BibManager {
       let attempt = 0;
       let loaded = false;
       for (;;) {
+        await this.plugin?.traceStartup?.('bib:attempt:start', { attempt });
         onStatus?.(
           attempt === 0
-            ? 'loading your Zotero library… (the first run can take a few minutes)'
+            ? fromCache
+              ? 'loading your saved Zotero library…'
+              : 'loading your Zotero library from Zotero… (the first run can take a few minutes)'
             : 'waiting for Zotero to start… retrying'
         );
         try {
@@ -876,6 +894,11 @@ export class BibManager {
           debugLog('[sw:bib] library load threw', e);
           outcome = { entries: 0, attempted: true, unreachable: true };
         }
+        await this.plugin?.traceStartup?.('bib:attempt:done', {
+          entries: outcome.entries,
+          unreachable: outcome.unreachable,
+          cache: this.bibCache.size,
+        });
 
         // Success: we reached Zotero and it gave us items (or the library is
         // genuinely empty AND we could reach it).
@@ -899,7 +922,7 @@ export class BibManager {
           break;
         }
         retrying();
-        await new Promise((r) => window.setTimeout(r, Math.min(2000 * attempt, 15_000)));
+        await new Promise((r) => window.setTimeout(r, Math.min(1000 * attempt, 8_000)));
       }
 
       if (!loaded) {
@@ -909,7 +932,9 @@ export class BibManager {
     }
 
     onStatus?.('building the citation engine…');
+    await this.plugin?.traceStartup?.('bib:engine:start', { cache: this.bibCache.size });
     await this.buildGlobalEngine();
+    await this.plugin?.traceStartup?.('bib:engine:done');
     this.buildFuseIndex();
 
     // Only now is the library genuinely loaded: release note renders from the
@@ -917,6 +942,7 @@ export class BibManager {
     this.hideZoteroOffline();
     this.markBackendReady();
     this.initPromise.resolve();
+    await this.plugin?.traceStartup?.('bib:load:resolved');
 
     // Re-render any open note NOW. A note opened while the library was still
     // loading rendered from the partial/empty cache — often leaving citations
@@ -1694,18 +1720,22 @@ export class BibManager {
     // Is Zotero actually up? Checked once up front so "unreachable" is reported
     // honestly rather than inferred from an empty result.
     let unreachable = false;
+    await this.plugin?.traceStartup?.('bib:isRunning:start');
     try {
       unreachable = !(await adapter.isRunning());
     } catch {
       unreachable = true;
     }
+    await this.plugin?.traceStartup?.('bib:isRunning:done', { unreachable });
 
     let failed = false;
     let entries = 0;
     for (const group of settings.zoteroGroups) {
       try {
         debugLog('[sw:bib] fetching group', group.id, group.name);
+        await this.plugin?.traceStartup?.('bib:getBib:start', { gid: group.id, fromCache });
         const res = await adapter.getBib('', group.id, fromCache);
+        await this.plugin?.traceStartup?.('bib:getBib:done', { gid: group.id, entries: res.list?.length ?? null });
         debugLog('[sw:bib] group', group.id, 'returned', res.list?.length ?? 'null', 'entries');
         if (!res.list?.length) continue;
 
@@ -1718,6 +1748,7 @@ export class BibManager {
           this.mergeZoteroEntry(entry);
         }
         entries += res.list.length;
+        await this.plugin?.traceStartup?.('bib:merge:done', { gid: group.id, entries: res.list.length, cache: this.bibCache.size });
       } catch (e) {
         failed = true;
         console.error('scholar-weft: Zotero load failed:', e);
@@ -2359,7 +2390,9 @@ export class BibManager {
     const { settings } = this.plugin;
 
     debugLog('[sw:bib] buildGlobalEngine, bibCache.size=', this.bibCache.size);
+    await this.plugin?.traceStartup?.('bib:setFuse:start', { cache: this.bibCache.size });
     this.setFuse(Array.from(this.bibCache.values()));
+    await this.plugin?.traceStartup?.('bib:setFuse:done');
 
     const style =
       settings.cslStylePath ||
@@ -2367,13 +2400,16 @@ export class BibManager {
       DEFAULT_CSL_STYLE;
     const lang = settings.cslLang || 'en-US';
 
+    await this.plugin?.traceStartup?.('bib:style:start');
     await this.getLangAndStyle(lang, {
       id: style,
       explicitPath: settings.cslStylePath,
     });
+    await this.plugin?.traceStartup?.('bib:style:done');
     if (!this.styleCache.has(style)) return;
 
     try {
+      await this.plugin?.traceStartup?.('bib:buildEngine:start');
       this.engine = this.buildEngine(
         lang,
         this.langCache,
@@ -2381,6 +2417,7 @@ export class BibManager {
         this.styleCache,
         this.bibCache
       );
+      await this.plugin?.traceStartup?.('bib:buildEngine:done');
     } catch (e) {
       console.error(e);
     }
@@ -2700,25 +2737,8 @@ export class BibManager {
 
     const processed = segs.map((s) => getCitations(s));
 
-    // Cold start: while the full library is still loading, fetch only THIS
-    // note's cited keys so it can render now instead of waiting minutes for the
-    // whole library. Otherwise wait for the full load as before.
-    if (this.backendLoading) {
-      const needed = new Set<string>();
-      processed.forEach((p) =>
-        p.citations.forEach((c) => {
-          if (c.id) needed.add(c.id);
-        })
-      );
-      await this.ensureKeysForRender([...needed]);
-      if (!shouldContinue()) return undefined;
-    } else {
-      await this.initPromise.promise;
-      if (!shouldContinue()) return undefined;
-    }
-
-    // Load the persistent cache once so both the prune path (no citations)
-    // and the fast path below see the on-disk state.
+    // Load the persistent cache first so a note with NO citations can return
+    // immediately: it needs nothing from the (deferred, CPU-heavy) library load.
     await this.loadRenderedCache();
 
     if (!processed.length) {
@@ -2773,18 +2793,45 @@ export class BibManager {
     const hash = this.noteCacheHash(file, content, settings);
     const persisted = this.renderedCache.get(file.path);
     const hashMatches = persisted && persisted.contentHash === hash;
+    // While the library is still loading (deferred until after startup), trust
+    // the persisted render: it was produced from this same content and settings,
+    // and the background load re-renders when it arrives. This lets a cited note
+    // paint immediately instead of waiting for the library.
+    const versionsMatch =
+      !persisted ||
+      !this.initPromise.settled ||
+      this.entryVersionsMatch(persisted, this.bibCache);
 
     if (
-      !this.backendLoading &&
+      (!this.backendLoading || !this.initPromise.settled) &&
       (!cachedDoc || !cachedDoc.source) &&
       hashMatches &&
-      this.entryVersionsMatch(persisted, this.bibCache)
+      versionsMatch
     ) {
       // Whole-note replay: content AND every cited Zotero entry unchanged.
       const result = this.fileCacheFromPersisted(file, persisted);
       if (!this.warmingSkipLRU) this.fileCache.set(file, result);
       this.dispatchResult(file, result, hash);
       return result.bib;
+    }
+
+    // We need an engine now: fetch just this note's keys while the library is
+    // loading, otherwise wait for it (already resolved, or about to be).
+    if (this.backendLoading) {
+      const needed = new Set<string>();
+      processed.forEach((p) =>
+        p.citations.forEach((c) => {
+          if (c.id) needed.add(c.id);
+        })
+      );
+      await this.ensureKeysForRender([...needed]);
+      if (!shouldContinue()) return undefined;
+    } else if (!this.initPromise.settled) {
+      // The library is lazy now (never loaded at startup). Ask for it in the
+      // background and leave this note for the re-render that follows; a note
+      // with a persisted render already replayed above.
+      this.plugin?.requestLibraryLoad?.();
+      return null;
     }
 
     const source =
@@ -3373,8 +3420,19 @@ export class BibManager {
     await this.saveSyncState();
   }
 
-  /** Load the fetched-children cache (once at startup). */
+  /** True once the fetched-children cache has been read from disk. */
+  childrenCacheLoaded = false;
+
+  /**
+   * Load the fetched-children cache (idempotent).
+   *
+   * Deliberately NOT part of `onload`: it is only needed when a literature note
+   * is imported/updated, so it loads lazily (and via the deferred startup
+   * queue) instead of competing with Obsidian's startup.
+   */
   async loadChildrenCache(): Promise<void> {
+    if (this.childrenCacheLoaded) return;
+    this.childrenCacheLoaded = true;
     try {
       const raw = await this.app.vault.adapter.read(
         normalizePath(`${SW_CACHE_DIR}/children-cache.json`)
@@ -3386,8 +3444,16 @@ export class BibManager {
     }
   }
 
+  /** Load the children cache on first use. */
+  async ensureChildrenCacheLoaded(): Promise<void> {
+    await this.loadChildrenCache();
+  }
+
   /** Persist the fetched-children cache (debounced by the caller). */
   async saveChildrenCache(): Promise<void> {
+    // Never write a partial cache: `childrenCache` is empty until the disk copy
+    // has been read, so saving before the lazy load would drop every entry.
+    if (!this.childrenCacheLoaded) return;
     try {
       const dir = normalizePath(SW_CACHE_DIR);
       if (!(await this.app.vault.adapter.exists(dir))) {
@@ -4162,13 +4228,40 @@ export class BibManager {
   }
 
   /**
-   * True when a file lives in a numbered content folder (`_1`, `_2`, …).
-   * The citation index only tracks these folders — temporary/system dirs and
-   * vault-root files aren't citation sources.
+   * True when a file belongs to the user-configured citation-index scope.
+   *
+   * The user names folders with glob patterns in settings: an include list
+   * (empty = every folder) and an exclude list (always wins). The patterns are
+   * matched against every ancestor folder of the note, so `_7 Sources` covers
+   * the whole tree under it while `_*` covers a top-level `_1 General/…` folder.
+   * The compiled scope is cached and only rebuilt when the settings change.
    */
   isIndexablePath(p: string): boolean {
-    const first = p.split('/')[0];
-    return /^_[0-9]/.test(first);
+    const settings = this.plugin?.settings;
+    const include = settings?.citationIndexInclude ?? '';
+    const exclude = settings?.citationIndexExclude ?? '';
+    const key = `${include}\u0001${exclude}`;
+    if (!this.indexScope || key !== this.indexScopeKey) {
+      this.indexScope = new IndexScope(include, exclude);
+      this.indexScopeKey = key;
+    }
+    return this.indexScope.matches(p);
+  }
+
+  /**
+   * Forget the citation index so the next reconcile scans the whole (in-scope)
+   * vault again. Needed when the scope settings change: files that were out of
+   * scope before have no entries and must be read once even though their mtimes
+   * are older than the watermark.
+   */
+  resetCitationIndex(): void {
+    this.citedKeysByFile.clear();
+    this.citedKeysBuiltAt = 0;
+    this.indexMdCount = 0;
+    this.citedKeysIndexDirty = true;
+    // Allow the empty, watermark-0 index to be persisted so a restart rebuilds
+    // from scratch instead of trusting the previous scope's disk index.
+    this.citationIndexForcePersist = true;
   }
 
   /**
@@ -4249,6 +4342,7 @@ export class BibManager {
 
     const present = new Set<string>();
     let read = 0;
+    let visited = 0;
     for (const f of files) {
       present.add(f.path);
       // Trusted: scanned at or before the watermark and unchanged since. A
@@ -4257,6 +4351,10 @@ export class BibManager {
       if (mtime !== 0 && mtime <= watermark) continue;
       await this.indexFileCitekeys(f);
       read++;
+      // Yield every so often so a large first scan never freezes the UI.
+      if (++visited % 50 === 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
     }
 
     // Drop files deleted/renamed away while Obsidian was closed.

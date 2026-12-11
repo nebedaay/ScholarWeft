@@ -227,6 +227,7 @@ import {
   matchNoteByZoteroKey,
   noteNameMatchesCitekey,
   isBareCitekeyName,
+  citekeyFromBasename,
   resolveOwnNotePath,
   zotLitChoice,
   type ForeignNoteChoice,
@@ -345,6 +346,10 @@ export async function fetchChildren(
   const libraryID = entry?.groupID && entry.groupID !== 1 ? entry.groupID : 1;
   const port = plugin.settings.zoteroPort || DEFAULT_ZOTERO_PORT;
 
+  // The children cache is loaded lazily (not at startup), so make sure it is
+  // available before we consult — and especially before we write — it.
+  await plugin.bibManager?.ensureChildrenCacheLoaded();
+
   // USE WHAT WE HAVE: an item's children cannot have changed while its
   // `_version` is unchanged, so do NOT re-fetch them. This is what makes a
   // template-only update (or any re-render) pure CPU instead of three Zotero
@@ -447,8 +452,8 @@ export async function maybeImportClickedCitekey(
   file: TFile
 ): Promise<void> {
   if (plugin.settings.importLitNoteOnLinkClick === false) return;
-  if (file.extension !== 'md' || !file.basename.startsWith('@')) return;
-  const key = file.basename.slice(1).trim();
+  if (file.extension !== 'md') return;
+  const key = citekeyFromBasename(file.basename);
   if (!key) return;
 
   const app = plugin.app;

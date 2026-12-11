@@ -95,6 +95,11 @@ export const DEFAULT_SETTINGS: ReferenceListSettings = {
   citeSearchMinChars: 0,
   prioritizeCiteKeyCompletion: true,
   showCitekeyTooltips: true,
+  /** Folders scanned for citations (glob patterns, comma-separated). Empty =
+   *  every folder. */
+  citationIndexInclude: '',
+  /** Folders never scanned for citations. Applied after the include list. */
+  citationIndexExclude: '',
   /** When true (default), notes render with the bundled template in the plugin
    *  folder. When off, `noteTemplatePath` selects a vault file instead. */
   useDefaultNoteTemplate: true,
@@ -246,6 +251,18 @@ export interface ReferenceListSettings {
    * (`docs`, `src`, `node_modules`).
    */
   convertExcludeFolders?: string;
+  /**
+   * Glob patterns (comma-separated, vault-relative) naming the folders whose
+   * notes are scanned for citations. Empty = every folder. `*` matches within
+   * one path segment, `**` across segments. `_7 Sources` matches that folder
+   * and everything under it.
+   */
+  citationIndexInclude?: string;
+  /**
+   * Glob patterns (comma-separated) naming folders that are never scanned for
+   * citations. Applied after the include list, so it always wins.
+   */
+  citationIndexExclude?: string;
   /**
    * When true, aliased citation wikilinks of the form [[@key|alias]] are
    * parsed as Pandoc citations. The alias text becomes the citation
@@ -1096,6 +1113,42 @@ export class ReferenceListSettingsTab extends PluginSettingTab {
           .onChange((value) => {
             this.plugin.settings.convertExcludeFolders = value.trim();
             void this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t('Folders to index for citations'))
+      .setDesc(
+        t(
+          'Which folders ScholarWeft scans for citekeys to keep its citation index (used by warm-up and “create notes for cited works lacking notes”). Comma-separated glob patterns relative to the vault root: * matches within one folder name, ** across folders. Empty = every folder. Example: _*'
+        )
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder('_*')
+          .setValue(this.plugin.settings.citationIndexInclude ?? '')
+          .onChange((value) => {
+            this.plugin.settings.citationIndexInclude = value.trim();
+            void this.plugin.saveSettings();
+            this.plugin.scheduleCitationIndexRebuild();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t('Folders excluded from the citation index'))
+      .setDesc(
+        t(
+          'Folders left out of the citation index, applied after the include list (so it always wins). Comma-separated glob patterns relative to the vault root. Example: _7 Sources'
+        )
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder('_7 Sources')
+          .setValue(this.plugin.settings.citationIndexExclude ?? '')
+          .onChange((value) => {
+            this.plugin.settings.citationIndexExclude = value.trim();
+            void this.plugin.saveSettings();
+            this.plugin.scheduleCitationIndexRebuild();
           })
       );
 

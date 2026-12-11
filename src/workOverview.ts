@@ -6,6 +6,7 @@ import { Modal, Notice, TFile } from 'obsidian';
 import type ReferenceList from './main';
 import { withAuthorOverview } from './authorOverview';
 import { completeOpenAiCompatible } from './llm';
+import { citekeyFromBasename } from './template/note-lookup';
 import { t } from './lang/helpers';
 
 export const DEFAULT_WORK_OVERVIEW_PROMPT =
@@ -14,7 +15,7 @@ export const DEFAULT_WORK_OVERVIEW_PROMPT =
 function noteCitekey(file: TFile, frontmatter: Record<string, unknown> | undefined): string {
   const value = frontmatter?.['citekey'];
   if (typeof value === 'string' && value.trim()) return value.trim();
-  return file.basename.startsWith('@') ? file.basename.slice(1) : '';
+  return citekeyFromBasename(file.basename) ?? '';
 }
 
 function cslName(value: unknown): string {

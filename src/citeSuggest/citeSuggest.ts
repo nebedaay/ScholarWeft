@@ -366,6 +366,7 @@ export class CiteSuggest extends EditorSuggest<Fuse.FuseResult<PartialCSLEntry>>
     // autocomplete looked broken. Fall through to the live Zotero search below
     // and, only if that finds nothing either, show a "still loading" line.
     const indexReady = bibManager.fuseReady;
+    if (!indexReady) plugin.requestLibraryLoad?.();
 
     // ── `@` and `@@`: our multi-field search ───────────────────────────────
     // Always uses the global index — per-file bibliography overrides are

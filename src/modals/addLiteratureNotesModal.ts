@@ -16,6 +16,7 @@ import {
   type ImportTypeGroup,
 } from '../template/import-filters';
 import { formatCitekey } from '../template/citekey-grammar';
+import { citekeyFromBasename } from '../template/note-lookup';
 import {
   sortImportEntries,
   type ImportSortMode,
@@ -643,9 +644,7 @@ export class AddLiteratureNotesModal extends Modal {
       const ck =
         typeof fm?.citekey === 'string'
           ? fm.citekey
-          : f.basename.startsWith('@')
-            ? f.basename.slice(1)
-            : null;
+          : citekeyFromBasename(f.basename);
       if (ck) this.litNotes.add(ck);
     }
   }

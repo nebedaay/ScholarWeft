@@ -453,16 +453,49 @@ export async function refreshZBib(
 
 /** A page from Zotero's native local API. `data` is the JSON body, whose
  *  shape depends on the endpoint (items, collections, …), so callers name it. */
+/**
+ * Upper bound for one Zotero local-API request. Without it, `requestUrl` can
+ * hang indefinitely when Zotero accepts the connection but never answers (for
+ * example, the "Allow other applications…" setting is off), which used to stall
+ * a note render waiting for a priority fetch. Overshooting is harmless: the
+ * background refresh retries later.
+ */
+const ZOTERO_REQUEST_TIMEOUT_MS = 8_000;
+
+/** Reject a promise that settles later than `ms`, so a stuck request can't hang us. */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms}ms`)),
+      ms
+    );
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        window.clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 async function zoteroNativeGet<T = unknown>(
   port: string,
   apiPath: string
 ): Promise<{ data: T; version: number; totalResults?: number }> {
-  const resp = await requestUrl({
-    url: `http://127.0.0.1:${port}${apiPath}`,
-    method: 'GET',
-    headers: defaultHeaders,
-    throw: false,
-  });
+  const resp = await withTimeout(
+    requestUrl({
+      url: `http://127.0.0.1:${port}${apiPath}`,
+      method: 'GET',
+      headers: defaultHeaders,
+      throw: false,
+    }),
+    ZOTERO_REQUEST_TIMEOUT_MS,
+    'Zotero native request'
+  );
   if (resp.status !== 200) throw new Error(`Zotero native: HTTP ${resp.status} for ${apiPath}`);
   const headers = resp.headers ?? {};
   const version = Number(
@@ -667,10 +700,13 @@ export async function getZBibNative(
       const cacheData = JSON.parse(
       await vaultAdapter().read(cachePath)
     ) as BibCacheFile;
-      // A CSL-mapping change must re-map EVERY entry, but this persisted list is
-      // only delta-refreshed otherwise. Serve it as-is only when it is current
-      // (or Zotero is down — then the migration runs on the next load with it up).
-      if (!needsMappingRemap(cacheData) || !isRunning) {
+      // Serve the cached library whenever the caller asked for the cache, even
+      // if a CSL-mapping re-map is pending. Withholding it left citations
+      // unformatted until Zotero was reachable, even though the cache was good
+      // enough to render; the background refresh re-maps and re-renders. When
+      // the caller did NOT ask for the cache, only fall back to it if Zotero is
+      // unreachable (a live load is otherwise the point).
+      if (loadCached || !needsMappingRemap(cacheData) || !isRunning) {
         return {
           list: applyGroupID(cacheData.items, groupId),
           version: cacheData.version ?? 0,
